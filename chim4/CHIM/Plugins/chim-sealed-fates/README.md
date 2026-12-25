@@ -24,7 +24,8 @@ The courier has changed employers. His working conditions have not improved.
   counts as **Read In Conversation**.
 - **Personal gift.** The gift box still works as before (the player signs, writes and pays; an NPC receives). The
   recipient's prompt says the sender called it a personal gift.
-- **Close Without Resending.** Stops a letter from being dispatched again. A late game answer can still deliver it.
+- **Close Without Resending.** Stops a letter from being dispatched again. A late game answer can still deliver it;
+  the letter then reopens and the recipient reads it like any delivered letter, as in CHIM (Legacy).
 - **Check Outcome.** For an **Outcome Unknown** letter, asks the game's delivery journal what happened, read-only, as
   CHIM (Legacy)'s Reconcile did. With JContainers, `DeliverLetter` journals each step in the co-save; **done** settles
   the letter as delivered, **nothing moved** makes it failed (so Retry is safe), anything else keeps it unknown.
@@ -37,20 +38,24 @@ The courier has changed employers. His working conditions have not improved.
 - **NPC replies, forwards and mediation** (setting, off by default). Two game hours after an NPC read a letter,
   the next dialogue reply or mail worker run may let it decide once: reply to the claimed sender, forward the letter
   with a cover note, ask a third NPC to mediate (the complete original travels with it), or stay silent. Limits as in
-  CHIM (Legacy): one decision per game hour, six game hours per NPC, at most three generated letters in a thread, one
+  CHIM (Legacy): one decision per game hour, six game hours per NPC, at most three NPC-written letters in a thread, one
   attempt per letter. The reply travels twelve game hours (one hour when both NPCs stand near the player), then the
   worker sends it physically: `DeliverLetter` for an NPC, a note from that NPC for the player.
 - **Offscreen NPC mail** (setting, off by default). A Background Life NPC may start one private text-only letter to
   another NPC from its newest Background Life diary entry (CHIM (Legacy) used its Background Life goal). It arrives
   after the same transit time in the recipient's prompt, labelled as text-only, and that NPC may answer it in turn (at
-  most two letters deep). No note or item moves.
+  most three NPC-written letters in one offscreen thread: the first letter and two replies). No note or item moves.
 - **Waiting-companion check-ins** (setting, off by default). The mail worker asks the game about companions it saw in
   the player's party (`ObserveCompanion`, at most four per game hour). After two observed game days of vanilla
   `WaitingForPlayer` while still a teammate, the companion may write one short letter (with CHIM (Legacy)'s claim
   guards), sent by courier after twelve game hours only while the same wait still holds with a fresh sample. Coming
   near the player cancels it.
-- **Who takes part.** An NPC writes or answers only while alive and with its Background Life **Send Letters** setting
-  on. Letters the worker writes are its own: the page can close them, never dispatch or retry them.
+- **Who takes part.** Only NPCs you choose: an NPC writes, answers or is offered as a contact only while alive, on the
+  Background Life roster (its own **Background Life** setting on, off by default) and with its **Send Letters** setting
+  not turned off, the same two flags CHIM (Legacy) needed. A letter whose reader cannot answer it then (not on the
+  roster, self-signed, no one to write to) uses up its one decision without a model call. Letters the worker writes
+  are its own: the page can close them, never dispatch or retry them. One the game cannot deliver now (no game, or an
+  NPC the game cannot find) waits a game hour behind the other due letters, so it never holds up the rest.
 - **Written evidence.** When an NPC first sees a letter in its prompt, the worker records the context event
   `plugin.chim-sealed-fates.letter_read` (hidden from NPC prompts) and offers the letter through the
   `written_evidence` service: `capability()`, `document()`, `forRecipient()` and `confirmedPlayerGift()` (gift
@@ -124,13 +129,18 @@ sees it in its prompt (CHIM (Legacy)'s exposure), once per letter. Letters to th
 
 ## Install
 
+No release ZIP has the CHIM build yet, so install it from the `chim4/` folder of this repo (a clone or the source
+download). Until a release ships the CHIM build, CHIM's Server Plugins page may offer the latest CHIM (Legacy) release
+as an update for Sealed Fates; that ZIP is the CHIM (Legacy) version, so keep using `chim4/`.
+
 1. Compile `chim4/Scripts/Source/ChimSealedFatesChim.psc` with the Papyrus Compiler. Imports: the folder of the
    script, CHIM's `CHIM_API.psc`, powerofthree's Papyrus Extender sources, JContainers sources and the vanilla and
-   SKSE sources. Do not ship
-   `CHIM_API.pex`.
+   SKSE sources. Do not ship `CHIM_API.pex`.
 2. Make one MO2 mod with `CHIM/Plugins/chim-sealed-fates/` and `Scripts/ChimSealedFatesChim.pex`.
 3. Start Skyrim. CHIM uploads and enables the plugin when it connects. Open **Sealed Fates** from
    **Settings > Tools > Server Plugins**.
+4. Optional: turn on the autonomous features in the plugin's settings, and put each NPC that may write on the
+   Background Life roster (its own **Background Life** setting).
 
 Requirements: CHIM, SKSE, and powerofthree's Papyrus Extender for letters with attachments. No ESP. JContainers is
 optional (Check Outcome). The NPC letter features use the **Letter Model** setting (Global: the dialogue connector).
@@ -142,6 +152,8 @@ Checked: `pack` with no warnings, a Papyrus compile with 0 errors, and 59 probes
 plugin host (routes, page, prompt sections, evidence event and service, decision parsing, cooldowns, transit, thread
 depth, offscreen arrival, Check Outcome results, companion episodes, item catalog, the worker, save rewind), plus 23
 probes for the review fixes (repeat Check Outcome, one courier note per answer, Mind Poisoning answers, the evidence
-lock, rewind of late events and hand-offs). Not
-checked: anything in game, and any model call (the NPC letter settings stayed off; decisions were checked with fixed
-answers).
+lock, rewind of late events and hand-offs), plus 19 probes for the PR review (owner and action-detail case, the
+roster opt-in, the reply window moving past letters that get no decision, undeliverable NPC letters waiting behind
+the others, companion sampling past an NPC the game cannot find, and a closed letter reopened by a late delivery).
+Not checked: anything in game, any model call (decisions were checked with fixed answers), and a reply decision by an
+NPC on the Background Life roster (the test server had none).

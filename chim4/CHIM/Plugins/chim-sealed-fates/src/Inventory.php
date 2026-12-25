@@ -121,10 +121,12 @@ final class Inventory {
     }
 
     /**
-     * Checks an owner key: "player" or "npc:<character id>".
+     * Checks an owner key: "player" or "npc:<character id>". Case does not count, because a Papyrus literal can reach
+     * the route in the case another script used first ("Player").
      */
     private static function owner(mixed $owner): string {
-        if ($owner === 'player' || (is_string($owner) && preg_match('/\Anpc:[1-9][0-9]{0,18}\z/D', $owner) === 1)) {
+        $owner = is_string($owner) ? strtolower($owner) : null;
+        if ($owner === 'player' || ($owner !== null && preg_match('/\Anpc:[1-9][0-9]{0,18}\z/D', $owner) === 1)) {
             return $owner;
         }
         throw new InvalidArgumentException('invalid_owner');

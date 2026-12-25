@@ -158,7 +158,8 @@ final class LetterBook {
                 'items' => self::encodeItems($letter['attachments']),
             ]);
         } catch (GameNotConnectedException) {
-            return $this->requeue($letterId, 'game_unavailable');
+            // CHIM also reports a connected game that cannot find the NPC this way.
+            return $this->requeue($letterId, 'game_unavailable_or_npc_not_found');
         } catch (InvalidArgumentException) {
             // CHIM does not know the NPC in game yet; nothing was sent.
             return $this->requeue($letterId, 'actor_unknown_to_game');
@@ -217,7 +218,8 @@ final class LetterBook {
     }
 
     /**
-     * Closes a letter without resending or refunding. A late game answer can still deliver it.
+     * Closes a letter without resending or refunding. A late game answer can still deliver it; the letter then reopens
+     * and works like any delivered letter (the recipient reads it), as in CHIM (Legacy).
      *
      * @return array<string, mixed>
      */
@@ -278,7 +280,7 @@ final class LetterBook {
         $status = $done->status;
         // Check Outcome reads the game's delivery journal. Only a journal entry that says nothing moved makes the letter
         // failed (and retryable); a missing entry, a skipped or expired check proves nothing, so it stays unknown.
-        if ($done->action === self::CHECK_ACTION && $status !== 'succeeded' && !($status === 'failed' && $done->detail === 'nothing_moved')) {
+        if ($done->action === self::CHECK_ACTION && $status !== 'succeeded' && !($status === 'failed' && strtolower($done->detail) === 'nothing_moved')) {
             $status = 'unknown';
         }
         $database->execute(
@@ -641,7 +643,8 @@ final class LetterBook {
             $gamets = (int) ($this->context->core()->playthrough()['gamets'] ?? $letter['dispatched_gamets'] ?? 0);
             $open = " AND state IN ('dispatched','unknown')";
             if ($result['status'] === 'succeeded') {
-                if ($this->update($letter['letter_id'], "state = 'delivered', reason = 'delivered', delivered_gamets = ?", [$gamets], $open) === 1
+                // A late delivery of a closed letter reopens it: the items moved, so the recipient reads it as well.
+                if ($this->update($letter['letter_id'], "state = 'delivered', reason = 'delivered', delivered_gamets = ?, closed_gamets = NULL", [$gamets], $open) === 1
                     && $letter['recipient_id'] === null) {
                     // The attachments reached the player; the letter itself follows by courier.
                     $this->update($letter['letter_id'], 'reason = ?', [$this->sendToPlayer($letter) ? 'courier' : 'note_not_sent']);
@@ -672,12 +675,16 @@ final class LetterBook {
     }
 
     /**
-     * Puts a claimed letter back in the queue when nothing was sent, notes why, and returns it.
+     * Puts a claimed letter back in the queue when nothing was sent, notes why, and returns it. A letter the worker
+     * owns waits one game hour and goes behind the other due letters, so letters the game cannot deliver now (an NPC
+     * it cannot find) never hold up the rest of the mail.
      *
      * @return array<string, mixed>
      */
     private function requeue(string $letterId, string $reason): array {
-        $this->update($letterId, "state = 'queued', reason = ?, dispatched_gamets = NULL", [$reason]);
+        $this->update($letterId, "state = 'queued', reason = ?, dispatched_gamets = NULL,"
+            . " due_gamets = CASE WHEN origin = 'player' THEN due_gamets ELSE ?::bigint END",
+            [$reason, $this->playthrough()['gamets'] + Policy::GAMETS_PER_HOUR]);
 
         return $this->get($letterId);
     }

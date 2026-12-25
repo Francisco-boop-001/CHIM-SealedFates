@@ -62,10 +62,9 @@ final class Companions {
             $id = (int) $row['character_id'];
             try {
                 $requestId = $this->context->game()->runAction($id, self::ACTION);
-            } catch (GameNotConnectedException) {
-                break;
-            } catch (InvalidArgumentException) {
-                // The game does not know this NPC now: no sample, so the wait continuity is not extended.
+            } catch (GameNotConnectedException | InvalidArgumentException) {
+                // No sample, so the wait continuity is not extended. CHIM also reports a connected game that cannot find
+                // the NPC as not connected, so the companion counts as asked and the others are still sampled.
                 $requestId = null;
             }
             $database->execute("UPDATE {$watch} SET asked_gamets = ?, request_id = ? WHERE playthrough_id = ? AND character_id = ?",
@@ -88,7 +87,9 @@ final class Companions {
             return;
         }
         $now = (int) $playthrough['gamets'];
-        $state = $done->status === 'succeeded' && in_array($done->detail, self::STATES, true) ? $done->detail : 'unknown';
+        // A Papyrus literal can arrive in the case another script used first ("Waiting"), so case does not count.
+        $detail = strtolower($done->detail);
+        $state = $done->status === 'succeeded' && in_array($detail, self::STATES, true) ? $detail : 'unknown';
         $key = [$row['playthrough_id'], (int) $row['character_id']];
         if ($state === 'waiting') {
             $continues = $row['state'] === 'waiting' && $row['episode'] !== null && $now - (int) $row['last_gamets'] <= Policy::hours(self::MAX_GAP_HOURS);

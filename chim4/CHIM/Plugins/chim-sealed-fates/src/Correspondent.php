@@ -7,9 +7,10 @@
  *
  * It runs only in the mail worker and in the deferred dialogue.reply.completed hook, never while the game waits, so it
  * may call the model. The limits are CHIM (Legacy)'s: a reply decision waits two game hours after the NPC read the
- * letter, one model decision per game hour for the playthrough, six game hours per NPC, three generated letters per
- * physical thread and two per offscreen thread, one attempt per source letter, diary entry or waiting episode, and
- * twelve game hours of transit (one hour when both NPCs stand near the player).
+ * letter, one model decision per game hour for the playthrough, six game hours per NPC, three NPC-written letters per
+ * thread (physical: replies to the player's letter; offscreen: the initiation and two replies), one attempt per source
+ * letter, diary entry or waiting episode, and twelve game hours of transit (one hour when both NPCs stand near the
+ * player).
  */
 declare(strict_types=1);
 
@@ -133,7 +134,7 @@ final class Correspondent {
         $rows = $database->fetchAll(
             "SELECT l.letter_id FROM {$letters} l WHERE l.playthrough_id = ? AND l.state = 'read' AND l.recipient_id IS NOT NULL"
                 . ' AND l.closed_gamets IS NULL AND l.read_gamets <= ?'
-                . " AND l.depth < CASE WHEN l.channel = 'offscreen' THEN ? ELSE ? END"
+                . " AND l.depth < CASE WHEN l.channel = 'offscreen' THEN ?::integer ELSE ?::integer END"
                 . ' AND NOT EXISTS (SELECT 1 FROM ' . $database->table('decisions') . ' d WHERE d.playthrough_id = l.playthrough_id AND d.source_letter_id = l.letter_id)'
                 . ' ORDER BY l.read_gamets, l.letter_id LIMIT 10',
             [$this->playthroughId(), $now - Policy::hours(self::REPLY_WAIT_HOURS), self::MAX_DEPTH['offscreen'], self::MAX_DEPTH['physical']],
@@ -145,16 +146,22 @@ final class Correspondent {
             }
             ['letter' => $letter, 'source' => $source] = $found;
             $selfId = (int) $letter['recipient_id'];
-            if ($this->eligible($selfId) !== true) {
+            $eligible = $this->eligible($selfId);
+            if ($eligible === null) {
                 continue;
             }
-            $self = $this->self($selfId);
+            // A letter that cannot get a decision uses up its one attempt without a model call, so it never holds up
+            // newer letters in this oldest-first window. It does not count for the cooldowns.
+            $self = $eligible ? $this->self($selfId) : null;
             $senderKey = Policy::key($source['claimed_sender']);
-            if ($self === null || $senderKey === 'npc:' . $selfId) {
-                continue;
-            }
-            $contacts = $this->contacts($selfId, $senderKey, $letter['channel'] === 'physical');
+            $contacts = $self !== null && $senderKey !== 'npc:' . $selfId ? $this->contacts($selfId, $senderKey, $letter['channel'] === 'physical') : [];
             if ($contacts === []) {
+                $this->skip($selfId, $letter['letter_id'], match (true) {
+                    !$eligible => 'recipient_ineligible',
+                    $self === null => 'recipient_unnamed',
+                    $senderKey === 'npc:' . $selfId => 'self_signed',
+                    default => 'no_contacts',
+                }, $now);
                 continue;
             }
             $decisionId = $this->claim('reply', $selfId, $letter['letter_id'], null, $now);
@@ -286,7 +293,7 @@ final class Correspondent {
             );
             $recent = $database->fetchOne(
                 "SELECT COUNT(*) FILTER (WHERE created_gamets > ?) AS global, COUNT(*) FILTER (WHERE actor_id = ? AND created_gamets > ?) AS actor"
-                    . " FROM {$decisions} WHERE playthrough_id = ? AND created_gamets <= ?",
+                    . " FROM {$decisions} WHERE playthrough_id = ? AND created_gamets <= ? AND status <> 'stale'",
                 [$now - Policy::hours(self::GLOBAL_COOLDOWN_HOURS), $actorId, $now - Policy::hours(self::ACTOR_COOLDOWN_HOURS), $playthroughId, $now],
             );
             if ((int) ($recent['global'] ?? 0) > 0 || (int) ($recent['actor'] ?? 0) > 0) {
@@ -301,6 +308,18 @@ final class Correspondent {
 
             return $inserted === 1 ? $decisionId : null;
         });
+    }
+
+    /**
+     * Records that a read letter gets no reply decision (status stale), so the reply window moves past it.
+     */
+    private function skip(int $actorId, string $letterId, string $reason, int $now): void {
+        $database = $this->context->database();
+        $database->execute(
+            'INSERT INTO ' . $database->table('decisions') . ' (decision_id, playthrough_id, kind, actor_id, source_letter_id, status, reason, created_gamets)'
+                . " VALUES (?, ?, 'reply', ?, ?, 'stale', ?, ?) ON CONFLICT DO NOTHING",
+            [LetterBook::newUuid(), $this->playthroughId(), $actorId, $letterId, $reason, $now],
+        );
     }
 
     /**
@@ -332,8 +351,9 @@ final class Correspondent {
     }
 
     /**
-     * Tells whether an NPC may take part in autonomous correspondence: alive and its Background Life Send Letters setting
-     * on. Null when that cannot be read now, which defers instead of refusing, as in CHIM (Legacy).
+     * Tells whether an NPC may take part in autonomous correspondence: alive, on the Background Life roster by its own
+     * setting (an explicit opt-in, off by default) and its Send Letters setting not turned off. CHIM (Legacy) needed the
+     * same two flags. Null when that cannot be read now, which defers instead of refusing, as in CHIM (Legacy).
      */
     public function eligible(int $characterId): ?bool {
         if ($characterId < 1) {
@@ -345,7 +365,10 @@ final class Correspondent {
                 return false;
             }
 
-            return $this->context->core()->config()->getFor('npc', $characterId, 'bgl.letters')['effective'] !== false;
+            $config = $this->context->core()->config();
+
+            return $config->getFor('npc', $characterId, 'bgl.enabled')['effective'] === true
+                && $config->getFor('npc', $characterId, 'bgl.letters')['effective'] !== false;
         } catch (Throwable) {
             return null;
         }
