@@ -123,17 +123,18 @@ final class LetterBook {
         if ($letter['closed']) {
             throw new DomainException('letter_closed');
         }
-        if ($letter['state'] !== 'queued') {
-            return $letter;
-        }
         $gamets = $this->playthrough()['gamets'];
+        // Claim the queued letter first, so two requests at the same moment cannot both send it and move the items twice.
+        if ($this->update($letterId, "state = 'dispatched', reason = NULL, dispatched_gamets = ?", [$gamets], " AND state = 'queued' AND closed_gamets IS NULL") === 0) {
+            return $this->get($letterId);
+        }
         $toPlayer = $letter['recipient_id'] === null;
         // A letter to the player with nothing attached needs no game script: CHIM's courier carries it.
         if ($toPlayer && $letter['attachments'] === []) {
             if (!$this->sendToPlayer($letter)) {
-                return $this->setReason($letterId, 'game_unavailable');
+                return $this->requeue($letterId, 'game_unavailable');
             }
-            $this->update($letterId, "state = 'delivered', reason = 'courier', dispatched_gamets = ?, delivered_gamets = ?", [$gamets, $gamets]);
+            $this->update($letterId, "state = 'delivered', reason = 'courier', delivered_gamets = ?", [$gamets]);
 
             return $this->get($letterId);
         }
@@ -148,12 +149,12 @@ final class LetterBook {
                 'items' => self::encodeItems($letter['attachments']),
             ]);
         } catch (GameNotConnectedException) {
-            return $this->setReason($letterId, 'game_unavailable');
+            return $this->requeue($letterId, 'game_unavailable');
         } catch (InvalidArgumentException) {
             // CHIM does not know the NPC in game yet; nothing was sent.
-            return $this->setReason($letterId, 'actor_unknown_to_game');
+            return $this->requeue($letterId, 'actor_unknown_to_game');
         }
-        $this->update($letterId, "state = 'dispatched', reason = NULL, action_request_id = ?, dispatched_gamets = ?", [$requestId, $gamets]);
+        $this->update($letterId, 'action_request_id = ?', [$requestId]);
         $this->applyResult($requestId);
 
         return $this->get($letterId);
@@ -165,11 +166,11 @@ final class LetterBook {
      * @return array<string, mixed>
      */
     public function retry(string $letterId): array {
-        $letter = $this->get($letterId);
-        if ($letter['closed'] || $letter['state'] !== 'failed') {
+        $this->get($letterId);
+        // Only one request can turn a failed letter back into a queued one.
+        if ($this->update($letterId, "state = 'queued', reason = NULL, action_request_id = NULL, dispatched_gamets = NULL", [], " AND state = 'failed' AND closed_gamets IS NULL") === 0) {
             throw new DomainException('retry_unsafe');
         }
-        $this->update($letterId, "state = 'queued', reason = NULL, action_request_id = NULL, dispatched_gamets = NULL", []);
 
         return $this->dispatch($letterId);
     }
@@ -368,24 +369,26 @@ final class LetterBook {
     }
 
     /**
-     * Notes why a letter is still queued and returns it.
+     * Puts a claimed letter back in the queue when nothing was sent, notes why, and returns it.
      *
      * @return array<string, mixed>
      */
-    private function setReason(string $letterId, string $reason): array {
-        $this->update($letterId, 'reason = ?', [$reason]);
+    private function requeue(string $letterId, string $reason): array {
+        $this->update($letterId, "state = 'queued', reason = ?, dispatched_gamets = NULL", [$reason]);
 
         return $this->get($letterId);
     }
 
     /**
-     * Runs one UPDATE on a letter; $set is fixed SQL with ? parameters.
+     * Runs one UPDATE on a letter and returns the rows changed; $set is fixed SQL with ? parameters and $only fixed
+     * extra conditions without parameters.
      *
      * @param list<mixed> $parameters
      */
-    private function update(string $letterId, string $set, array $parameters): void {
+    private function update(string $letterId, string $set, array $parameters, string $only = ''): int {
         $database = $this->context->database();
-        $database->execute('UPDATE ' . $database->table('letters') . " SET {$set} WHERE letter_id = ?", array_merge($parameters, [$letterId]));
+
+        return $database->execute('UPDATE ' . $database->table('letters') . " SET {$set} WHERE letter_id = ?{$only}", array_merge($parameters, [$letterId]));
     }
 
     /**
