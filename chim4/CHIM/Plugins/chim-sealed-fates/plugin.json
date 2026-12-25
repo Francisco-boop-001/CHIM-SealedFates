@@ -1,0 +1,71 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
+  "id": "chim-sealed-fates",
+  "name": "Sealed Fates",
+  "version": "0.1.0-dev.34",
+  "description": "PRE-ALPHA letters with consequences: write a letter under any signature, attach items or gold, and the recipient NPC reads it in conversation. Optional NPC replies, offscreen NPC mail and waiting-companion check-ins.",
+  "authors": [{"name": "Odigo (Francisco-boop-001)", "url": "https://github.com/Francisco-boop-001"}],
+  "license": "MIT",
+  "homepage": "https://github.com/Francisco-boop-001/CHIM-SealedFates",
+
+  "api": "^1.0.0",
+
+  "suggests": {"mind-poisoning": "^0.1"},
+
+  "entry": "ChimSealedFates\\ChimSealedFatesPlugin",
+  "autoload": {"psr-4": {"ChimSealedFates\\": "src/"}},
+  "load_script": "ChimSealedFatesChim",
+
+  "hooks": [
+    "dialogue.context.sections",
+    "dialogue.reply.completed",
+    "plugin.action.completed",
+    "save.loaded",
+    "playthrough.deleted"
+  ],
+
+  "settings": {
+    "autonomous_replies": {
+      "type": "boolean", "default": false, "label": "NPC Replies, Forwards And Mediation", "group": "Autonomous Correspondence",
+      "description": "An NPC who read a letter may answer it, forward it or ask a third NPC to mediate, two game hours later. Only NPCs you put on the Background Life roster (their own Background Life setting on) whose Send Letters setting is on take part."
+    },
+    "offscreen_mail": {
+      "type": "boolean", "default": false, "label": "Offscreen NPC Mail", "group": "Autonomous Correspondence",
+      "description": "Background Life NPCs may write private text-only letters to other NPCs from their newest diary entry. No physical note or item moves."
+    },
+    "companion_checkins": {
+      "type": "boolean", "default": false, "label": "Waiting-Companion Check-Ins", "group": "Autonomous Correspondence",
+      "description": "A companion seen waiting for you for two game days may send one short letter by courier. Only companions on the Background Life roster. The game is asked about each companion at most once per game hour."
+    },
+    "letter_connector": {
+      "type": "llm_connector", "default": 0, "label": "Letter Model", "group": "Autonomous Correspondence",
+      "description": "The model that writes NPC letters. Global uses the dialogue connector."
+    }
+  },
+
+  "event_types": {
+    "letter_read": {
+      "description": "An NPC saw a Sealed Fates letter in its prompt for the first time (written evidence for other plugins).",
+      "fields": {
+        "document_id": {"type": "string", "required": true, "description": "The letter's UUID."},
+        "claimed_sender": {"type": "string", "required": true, "description": "The signature, a claim."}
+      },
+      "roles": ["recipient"],
+      "visible_to_npcs": false,
+      "lifetime_hours": 744
+    }
+  },
+
+  "actions": {
+    "DeliverLetter": {"confirmation": "none", "game": {"script": "ChimSealedFatesChim"}},
+    "CheckLetter": {"confirmation": "none", "game": {"script": "ChimSealedFatesChim"}},
+    "ObserveCompanion": {"confirmation": "none", "game": {"script": "ChimSealedFatesChim"}},
+    "ScanInventory": {"confirmation": "none", "game": {"script": "ChimSealedFatesChim"}}
+  },
+
+  "workers": {
+    "mail": {"interval_seconds": 60}
+  },
+
+  "page": {"title": "Sealed Fates", "url": "web/index.php", "icon": "✉️"}
+}

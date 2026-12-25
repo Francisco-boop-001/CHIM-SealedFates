@@ -1,0 +1,76 @@
+/* The Sealed Fates page, inside chim's page shell. It keeps the shell's colours and adds layout only. */
+.sealed-fates {
+    max-width: 70rem;
+}
+
+.sealed-fates h2 {
+    margin: 1.5rem 0 0.5rem;
+}
+
+.sealed-fates__status:empty {
+    display: none;
+}
+
+.sealed-fates__status {
+    padding: 0.5rem 0.75rem;
+    border-left: 4px solid currentColor;
+}
+
+.sealed-fates__table {
+    overflow-x: auto;
+}
+
+.sealed-fates table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.sealed-fates th,
+.sealed-fates td {
+    padding: 0.4rem 0.5rem;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid rgb(128 128 128 / 35%);
+}
+
+.sealed-fates td button {
+    margin: 0.25rem 0.25rem 0 0;
+}
+
+.sealed-fates__body {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.sealed-fates__empty {
+    opacity: 0.75;
+}
+
+.sealed-fates__compose label {
+    display: block;
+    margin: 0.5rem 0;
+}
+
+.sealed-fates__compose select,
+.sealed-fates__compose textarea,
+.sealed-fates__compose input:not([type="checkbox"]) {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.sealed-fates__identities,
+.sealed-fates__items {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+    gap: 0 1rem;
+}
+
+.sealed-fates__compose fieldset {
+    margin: 1rem 0;
+}
+
+.sealed-fates__gift input {
+    margin-right: 0.4rem;
+}
