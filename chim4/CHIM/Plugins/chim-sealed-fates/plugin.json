@@ -1,0 +1,31 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Dwemer-Dynamics/CHIM/dev/client/docs/plugins/plugin.schema.json",
+  "id": "chim-sealed-fates",
+  "name": "Sealed Fates",
+  "version": "0.1.0-dev.34",
+  "description": "PRE-ALPHA letters with consequences: write a letter under any signature, attach items or gold, and the recipient NPC reads it in conversation.",
+  "authors": [{"name": "Odigo (Francisco-boop-001)", "url": "https://github.com/Francisco-boop-001"}],
+  "license": "MIT",
+  "homepage": "https://github.com/Francisco-boop-001/CHIM-SealedFates",
+
+  "api": "^1.0.0",
+
+  "entry": "ChimSealedFates\\ChimSealedFatesPlugin",
+  "autoload": {"psr-4": {"ChimSealedFates\\": "src/"}},
+
+  "hooks": [
+    "dialogue.context.sections",
+    "plugin.action.completed",
+    "save.loaded",
+    "playthrough.deleted"
+  ],
+
+  "actions": {
+    "DeliverLetter": {
+      "confirmation": "none",
+      "game": {"script": "ChimSealedFatesChim"}
+    }
+  },
+
+  "page": {"title": "Sealed Fates", "url": "web/index.php", "icon": "✉️"}
+}

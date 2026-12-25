@@ -66,6 +66,15 @@ Existing transaction and identity safeguards remain. Dev.18 replaces global `MAX
 
 This release does not add romance or debt collection mechanics, authenticate signatures, or establish that a model can reliably detect forgery. It makes no new provider-evaluation or Skyrim-gameplay claim. The dev.14 recovery kit remains historical evidence for its exact older pairing only, not dev.29 integration proof.
 
+## CHIM
+
+An optional port for CHIM (the new CHIM 4.0.0 Beta, [Dwemer-Dynamics/CHIM](https://github.com/Dwemer-Dynamics/CHIM)) lives in [chim4/](chim4/). It covers composing, delivery with attachments, recipient reading and save rewind; autonomous and offscreen correspondence are not ported yet. Everything above describes the CHIM (Legacy) version, which is unchanged.
+
+- **CHIM:** compile `chim4/Scripts/Source/ChimSealedFatesChim.psc`, then install `CHIM/Plugins/chim-sealed-fates/` and `Scripts/ChimSealedFatesChim.pex` as one MO2 mod. CHIM uploads and enables the plugin when Skyrim connects; open **Sealed Fates** on the Server Plugins page.
+- **CHIM (Legacy):** install the ZIP above, as before.
+
+Details and limits: [the CHIM plugin README](chim4/CHIM/Plugins/chim-sealed-fates/README.md).
+
 ## Project documents
 
 - [Changelog](CHANGELOG.md)

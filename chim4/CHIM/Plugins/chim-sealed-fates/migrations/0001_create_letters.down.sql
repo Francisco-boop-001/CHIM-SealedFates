@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS action_results;
+DROP TABLE IF EXISTS letters;
