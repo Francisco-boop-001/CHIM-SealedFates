@@ -15,7 +15,11 @@ ALTER TABLE letters
     ADD COLUMN due_gamets bigint,
     ADD COLUMN episode uuid,
     ADD COLUMN evidence_event_id bigint,
-    ADD COLUMN evidence_handed boolean NOT NULL DEFAULT FALSE;
+    ADD COLUMN evidence_gamets bigint,
+    ADD COLUMN evidence_handed boolean NOT NULL DEFAULT FALSE,
+    ADD COLUMN handed_gamets bigint,
+    -- Check Outcome's own request id; action_request_id keeps the original DeliverLetter.
+    ADD COLUMN check_request_id text UNIQUE;
 
 ALTER TABLE letters DROP CONSTRAINT IF EXISTS letters_state_check;
 ALTER TABLE letters ADD CONSTRAINT letters_state_check

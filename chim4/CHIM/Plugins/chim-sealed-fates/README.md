@@ -28,7 +28,8 @@ The courier has changed employers. His working conditions have not improved.
 - **Check Outcome.** For an **Outcome Unknown** letter, asks the game's delivery journal what happened, read-only, as
   CHIM (Legacy)'s Reconcile did. With JContainers, `DeliverLetter` journals each step in the co-save; **done** settles
   the letter as delivered, **nothing moved** makes it failed (so Retry is safe), anything else keeps it unknown.
-  Without JContainers the check answers `journal_unavailable` and nothing changes.
+  Each check asks about the original delivery, so the player can check again, and a late delivery answer still
+  settles the letter. Without JContainers the check answers `journal_unavailable` and nothing changes.
 - **Item search.** The game half posts the player's items on every load and after each letter the player pays for;
   **Refresh Items From Game** asks for the chosen payer's items now (the action needs an NPC the game knows: the
   paying NPC, or for the player a party member or an NPC near the player). Playable, not equipped and not quest items,
@@ -53,9 +54,11 @@ The courier has changed employers. His working conditions have not improved.
 - **Written evidence.** When an NPC first sees a letter in its prompt, the worker records the context event
   `plugin.chim-sealed-fates.letter_read` (hidden from NPC prompts) and offers the letter through the
   `written_evidence` service: `capability()`, `document()`, `forRecipient()` and `confirmedPlayerGift()` (gift
-  affinity). With Mind Poisoning enabled, each exposure is also handed to its `written_evidence` service once.
+  affinity). With Mind Poisoning enabled, each exposure is also handed to its `written_evidence` service once. While
+  Mind Poisoning is paused, exposures wait and are handed on when it runs again.
 - **Saves rewind.** Loading an older save removes letters written after it, puts deliveries after it back to
-  **Waiting To Send** (an NPC's letter back to its transit), undoes later reads, exposures and closes, and forgets
+  **Waiting To Send** (an NPC's letter back to its transit), undoes later reads, exposures and closes (and records
+  and hands on again an earlier exposure whose event or Mind Poisoning hand-off came after the save), and forgets
   later decisions and companion samples. Deleting a playthrough deletes its letters.
 
 ## How CHIM (Legacy) maps to CHIM
@@ -89,7 +92,7 @@ sees it in its prompt (CHIM (Legacy)'s exposure), once per letter. Letters to th
 
 - **Event.** `plugin.chim-sealed-fates.letter_read`, role `recipient`, fields `document_id` and `claimed_sender`,
   hidden from NPC prompts. Listen with `game.event.recorded`; it needs no `suggests`.
-- **Service.** List `"suggests": {"chim-sealed-fates": "^0.1.0-0"}`, then
+- **Service.** List `"suggests": {"chim-sealed-fates": "^0.1.0-dev"}`, then
   `$context->service('chim-sealed-fates', 'written_evidence')` (null when absent or off):
 
   | Method | Returns |
@@ -137,6 +140,8 @@ The CHIM (Legacy) Sealed Fates mod is not needed for CHIM, and the two versions 
 
 Checked: `pack` with no warnings, a Papyrus compile with 0 errors, and 59 probes on a local CHIM server through the
 plugin host (routes, page, prompt sections, evidence event and service, decision parsing, cooldowns, transit, thread
-depth, offscreen arrival, Check Outcome results, companion episodes, item catalog, the worker, save rewind). Not
+depth, offscreen arrival, Check Outcome results, companion episodes, item catalog, the worker, save rewind), plus 23
+probes for the review fixes (repeat Check Outcome, one courier note per answer, Mind Poisoning answers, the evidence
+lock, rewind of late events and hand-offs). Not
 checked: anything in game, and any model call (the NPC letter settings stayed off; decisions were checked with fixed
 answers).

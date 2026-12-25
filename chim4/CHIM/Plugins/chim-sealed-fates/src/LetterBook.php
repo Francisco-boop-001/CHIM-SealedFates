@@ -179,7 +179,7 @@ final class LetterBook {
             throw new DomainException('scheduler_owned');
         }
         // Only one request can turn a failed letter back into a queued one.
-        if ($this->update($letterId, "state = 'queued', reason = NULL, action_request_id = NULL, dispatched_gamets = NULL", [], " AND state = 'failed' AND closed_gamets IS NULL") === 0) {
+        if ($this->update($letterId, "state = 'queued', reason = NULL, action_request_id = NULL, check_request_id = NULL, dispatched_gamets = NULL", [], " AND state = 'failed' AND closed_gamets IS NULL") === 0) {
             throw new DomainException('retry_unsafe');
         }
 
@@ -189,7 +189,8 @@ final class LetterBook {
     /**
      * Check Outcome for an unknown letter: asks the game's delivery journal (JContainers) what the original
      * DeliverLetter did, read-only, as CHIM (Legacy)'s Reconcile did. Nothing is sent or moved. The answer arrives in
-     * plugin.action.completed and settles the letter, or leaves it unknown.
+     * plugin.action.completed and settles the letter, or leaves it unknown. The check's own request id goes in
+     * check_request_id, so every later check still asks about the original delivery and its late answer still matches.
      *
      * @return array<string, mixed>
      */
@@ -209,7 +210,7 @@ final class LetterBook {
         } catch (InvalidArgumentException) {
             throw new DomainException('actor_unknown_to_game');
         }
-        $this->update($letterId, 'action_request_id = ?', [$requestId], " AND state = 'unknown'");
+        $this->update($letterId, 'check_request_id = ?', [$requestId], " AND state = 'unknown'");
         $this->applyResult($requestId);
 
         return $this->get($letterId);
@@ -405,13 +406,25 @@ final class LetterBook {
         $database->execute("DELETE FROM {$letters} WHERE playthrough_id = ? AND created_gamets > ?", $at);
         $database->execute(
             "UPDATE {$letters} SET state = CASE WHEN origin = 'player' THEN 'queued' ELSE 'scheduled' END, reason = NULL, action_request_id = NULL,"
-                . ' dispatched_gamets = NULL, delivered_gamets = NULL, read_gamets = NULL, evidence_event_id = NULL, evidence_handed = FALSE'
+                . ' check_request_id = NULL, dispatched_gamets = NULL, delivered_gamets = NULL, read_gamets = NULL, evidence_event_id = NULL,'
+                . ' evidence_gamets = NULL, evidence_handed = FALSE, handed_gamets = NULL'
                 . ' WHERE playthrough_id = ? AND COALESCE(delivered_gamets, dispatched_gamets) > ?',
             $at,
         );
         $database->execute(
-            "UPDATE {$letters} SET state = 'delivered', read_gamets = NULL, evidence_event_id = NULL, evidence_handed = FALSE"
-                . " WHERE playthrough_id = ? AND state = 'read' AND read_gamets > ?",
+            "UPDATE {$letters} SET state = 'delivered', read_gamets = NULL, evidence_event_id = NULL, evidence_gamets = NULL, evidence_handed = FALSE,"
+                . " handed_gamets = NULL WHERE playthrough_id = ? AND state = 'read' AND read_gamets > ?",
+            $at,
+        );
+        // An exposure from before the save whose letter_read event or Mind Poisoning hand-off came after it: the load
+        // removed that event or claim, so the worker records and hands the letter on again.
+        $database->execute(
+            "UPDATE {$letters} SET evidence_event_id = NULL, evidence_gamets = NULL, evidence_handed = FALSE, handed_gamets = NULL"
+                . " WHERE playthrough_id = ? AND state = 'read' AND evidence_gamets > ?",
+            $at,
+        );
+        $database->execute(
+            "UPDATE {$letters} SET evidence_handed = FALSE, handed_gamets = NULL WHERE playthrough_id = ? AND evidence_handed AND handed_gamets > ?",
             $at,
         );
         $database->execute("UPDATE {$letters} SET closed_gamets = NULL WHERE playthrough_id = ? AND closed_gamets > ?", $at);
@@ -507,17 +520,17 @@ final class LetterBook {
     }
 
     /**
-     * Stores the letter_read event id of an exposure, once.
+     * Stores the letter_read event id of an exposure and the game time it was recorded at, once.
      */
-    public function markRecorded(string $letterId, int $eventId): void {
-        $this->update($letterId, 'evidence_event_id = ?', [$eventId], ' AND evidence_event_id IS NULL');
+    public function markRecorded(string $letterId, int $eventId, int $gamets): void {
+        $this->update($letterId, 'evidence_event_id = ?, evidence_gamets = ?', [$eventId, $gamets], ' AND evidence_event_id IS NULL');
     }
 
     /**
-     * Marks an exposure as handed to the recipient-side plugins (Mind Poisoning), so it is handed on once.
+     * Marks an exposure as handed to the recipient-side plugins (Mind Poisoning) at a game time, so it is handed on once.
      */
-    public function markHanded(string $letterId): void {
-        $this->update($letterId, 'evidence_handed = TRUE', []);
+    public function markHanded(string $letterId, int $gamets): void {
+        $this->update($letterId, 'evidence_handed = TRUE, handed_gamets = ?', [$gamets]);
     }
 
     /**
@@ -608,14 +621,16 @@ final class LetterBook {
      * Applies a stored game answer to the letter that sent it, once that letter has stored the request id.
      *
      * succeeded is delivered; failed and skipped are failed (nothing moved, so Retry is safe); unknown and expired stay
-     * unknown and are never resent. A later answer may settle an unknown letter but never undoes a delivery.
+     * unknown and are never resent. A later answer may settle an unknown letter but never undoes a delivery. The
+     * request id is the letter's DeliverLetter or its newest CheckLetter. Each change is conditional on the state, so
+     * two runs on the same answer change the letter (and send the courier note) once.
      */
     private function applyResult(string $requestId): void {
         $database = $this->context->database();
         $result = $database->fetchOne('SELECT status, detail FROM ' . $database->table('action_results') . ' WHERE request_id = ?', [$requestId]);
         $row = $database->fetchOne(
-            'SELECT ' . self::COLUMNS . ', playthrough_id FROM ' . $database->table('letters') . ' WHERE action_request_id = ?',
-            [$requestId],
+            'SELECT ' . self::COLUMNS . ', playthrough_id FROM ' . $database->table('letters') . ' WHERE action_request_id = ? OR check_request_id = ?',
+            [$requestId, $requestId],
         );
         if ($result === null || $row === null) {
             return;
@@ -624,14 +639,17 @@ final class LetterBook {
         $detail = (string) $result['detail'];
         if (in_array($letter['state'], ['dispatched', 'unknown'], true)) {
             $gamets = (int) ($this->context->core()->playthrough()['gamets'] ?? $letter['dispatched_gamets'] ?? 0);
+            $open = " AND state IN ('dispatched','unknown')";
             if ($result['status'] === 'succeeded') {
-                // The attachments reached the player; the letter itself follows by courier.
-                $reason = $letter['recipient_id'] === null ? ($this->sendToPlayer($letter) ? 'courier' : 'note_not_sent') : 'delivered';
-                $this->update($letter['letter_id'], "state = 'delivered', reason = ?, delivered_gamets = ?", [$reason, $gamets]);
+                if ($this->update($letter['letter_id'], "state = 'delivered', reason = 'delivered', delivered_gamets = ?", [$gamets], $open) === 1
+                    && $letter['recipient_id'] === null) {
+                    // The attachments reached the player; the letter itself follows by courier.
+                    $this->update($letter['letter_id'], 'reason = ?', [$this->sendToPlayer($letter) ? 'courier' : 'note_not_sent']);
+                }
             } elseif (in_array($result['status'], ['failed', 'skipped'], true)) {
-                $this->update($letter['letter_id'], "state = 'failed', reason = ?", [$detail !== '' ? $detail : $result['status']]);
+                $this->update($letter['letter_id'], "state = 'failed', reason = ?", [$detail !== '' ? $detail : $result['status']], $open);
             } else {
-                $this->update($letter['letter_id'], "state = 'unknown', reason = ?", [$detail !== '' ? $detail : (string) $result['status']]);
+                $this->update($letter['letter_id'], "state = 'unknown', reason = ?", [$detail !== '' ? $detail : (string) $result['status']], $open);
             }
         }
         $database->execute('DELETE FROM ' . $database->table('action_results') . " WHERE request_id = ? OR received_at < now() - interval '1 day'", [$requestId]);

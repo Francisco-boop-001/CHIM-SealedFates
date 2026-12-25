@@ -17,4 +17,7 @@ ALTER TABLE letters
     DROP COLUMN IF EXISTS due_gamets,
     DROP COLUMN IF EXISTS episode,
     DROP COLUMN IF EXISTS evidence_event_id,
-    DROP COLUMN IF EXISTS evidence_handed;
+    DROP COLUMN IF EXISTS evidence_gamets,
+    DROP COLUMN IF EXISTS evidence_handed,
+    DROP COLUMN IF EXISTS handed_gamets,
+    DROP COLUMN IF EXISTS check_request_id;

@@ -41,16 +41,29 @@ final class Correspondent {
      * Poisoning when that plugin offers its written_evidence service. Returns how many letters it recorded.
      */
     public function publishEvidence(int $limit = 5): int {
-        $recorded = 0;
-        foreach ($this->letters->unrecordedExposures($limit) as $letter) {
-            $eventId = $this->context->core()->recordEvent('letter_read', [(int) $letter['recipient_id']], ['recipient'], [
-                'document_id' => $letter['letter_id'],
-                'claimed_sender' => mb_substr($letter['sender_name'], 0, 200),
-                'text' => mb_substr($letter['recipient_name'] . ' read a letter signed ' . $letter['sender_name'] . '.', 0, 500),
-            ]);
-            $this->letters->markRecorded($letter['letter_id'], $eventId);
-            $recorded++;
-        }
+        $database = $this->context->database();
+        // The worker and the deferred hook may run at once: only the run holding the lock records, so each letter gets
+        // one letter_read event. The other run skips (waiting could pass the plugin SQL timeout); the next run takes
+        // what is left.
+        $recorded = $database->transactional(function () use ($database, $limit): int {
+            $locked = $database->fetchOne("SELECT pg_try_advisory_xact_lock(hashtext('chim-sealed-fates:evidence')) AS locked")['locked'] ?? false;
+            if (!in_array($locked, [true, 't', 'true', 1, '1'], true)) {
+                return 0;
+            }
+            $recorded = 0;
+            foreach ($this->letters->unrecordedExposures($limit) as $letter) {
+                $eventId = $this->context->core()->recordEvent('letter_read', [(int) $letter['recipient_id']], ['recipient'], [
+                    'document_id' => $letter['letter_id'],
+                    'claimed_sender' => mb_substr($letter['sender_name'], 0, 200),
+                    'text' => mb_substr($letter['recipient_name'] . ' read a letter signed ' . $letter['sender_name'] . '.', 0, 500),
+                ]);
+                // The event takes the playthrough's newest game time; save rewind compares against it.
+                $this->letters->markRecorded($letter['letter_id'], $eventId, (int) $this->now());
+                $recorded++;
+            }
+
+            return $recorded;
+        });
         $this->handToMindPoisoning($limit);
 
         return $recorded;
@@ -349,7 +362,9 @@ final class Correspondent {
 
     /**
      * Hands recorded exposures to Mind Poisoning's written_evidence service (version 1), once each.
-     * Without that plugin the letters wait, so turning it on later still judges the recent ones.
+     * Without that plugin, or while it is paused, the letters wait, so turning it on later still judges the recent ones.
+     * Any other answer (queued, a repeat's own status, or a permanent invalid) counts as handed, so a letter Mind
+     * Poisoning will never take cannot block the ones after it.
      */
     private function handToMindPoisoning(int $limit): void {
         try {
@@ -373,8 +388,13 @@ final class Correspondent {
                 continue;
             }
             try {
-                $judge->submit(self::envelope($document, fn (string $formId): string => $this->itemName($playthroughId, $formId)));
-                $this->letters->markHanded((string) $row['letter_id']);
+                $answer = $judge->submit(self::envelope($document, fn (string $formId): string => $this->itemName($playthroughId, $formId)));
+                $later = is_array($answer) && in_array([$answer['status'] ?? null, $answer['reason'] ?? null], [['skipped', 'plugin_paused'], ['invalid', 'scope_stale']], true);
+                if ($later) {
+                    // Paused, or another save loaded meanwhile: the next run hands it again.
+                    return;
+                }
+                $this->letters->markHanded((string) $row['letter_id'], (int) $this->now());
             } catch (Throwable $error) {
                 $this->context->log(Logger::WARN, 'Mind Poisoning did not take written evidence: ' . $error->getMessage());
 
