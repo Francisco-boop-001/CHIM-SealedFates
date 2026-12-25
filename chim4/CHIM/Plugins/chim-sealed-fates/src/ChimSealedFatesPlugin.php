@@ -4,8 +4,9 @@
  * Sealed Fates for CHIM: the server half of the optional CHIM port of CHIM-SealedFates.
  *
  * It keeps letters in the plugin's own tables, shows a recipient NPC its delivered letters in a prompt section,
- * records how the game ran each DeliverLetter action, rewinds letters when an older save loads, and answers the routes
- * the Sealed Fates page (web/index.php) calls.
+ * records how the game ran each action, rewinds letters when an older save loads, runs the autonomous correspondence
+ * (the mail worker and the deferred dialogue.reply.completed hook), offers the written_evidence service and answers
+ * the routes the Sealed Fates page (web/index.php) and the game half call.
  */
 declare(strict_types=1);
 
@@ -15,6 +16,7 @@ use Chim\Managers\PluginManager\Api\Hooks;
 use Chim\Managers\PluginManager\Api\Payload\ActionCompletedPayload;
 use Chim\Managers\PluginManager\Api\Payload\ApiResponse;
 use Chim\Managers\PluginManager\Api\Payload\ContextSectionsPayload;
+use Chim\Managers\PluginManager\Api\Payload\DialogueReplyCompletedEvent;
 use Chim\Managers\PluginManager\Api\Payload\PlaythroughDeletedEvent;
 use Chim\Managers\PluginManager\Api\Payload\SaveEvent;
 use Chim\Managers\PluginManager\Api\PluginInterface;
@@ -22,33 +24,63 @@ use Chim\Managers\PluginManager\Api\PluginRegistrar;
 use Chim\Managers\PluginManager\Api\PluginRoute;
 use DomainException;
 use InvalidArgumentException;
+use Throwable;
 
 final class ChimSealedFatesPlugin implements PluginInterface {
     /**
      * Attaches every handler. register() runs once per PHP process and must not read the database.
      */
     public function register(PluginRegistrar $registrar): void {
-        $letters = new LetterBook($registrar->context());
+        $context = $registrar->context();
+        $letters = new LetterBook($context);
+        $mail = new Correspondent($context, $letters);
+        $companions = new Companions($context, $letters);
+        $inventory = new Inventory($context);
+        $evidence = new WrittenEvidence($letters);
 
         $registrar->promptSection('sealed_fates_letters', fn (ContextSectionsPayload $turn): array => $letters->promptLines($turn), after: 'character');
-        $registrar->filter(Hooks::PLUGIN_ACTION_COMPLETED, static function (ActionCompletedPayload $done) use ($letters): ActionCompletedPayload {
-            if ($done->action === LetterBook::ACTION) {
+        $registrar->filter(Hooks::PLUGIN_ACTION_COMPLETED, static function (ActionCompletedPayload $done) use ($letters, $companions): ActionCompletedPayload {
+            if ($done->action === LetterBook::ACTION || $done->action === LetterBook::CHECK_ACTION) {
                 $letters->recordResult($done);
+            } elseif ($done->action === Companions::ACTION) {
+                $companions->record($done);
             }
 
             return $done;
         });
+        // After a dialogue reply, as CHIM (Legacy) decided after native dialogue: record what the NPC just read and let
+        // one NPC answer a letter it read earlier. Deferred, so the model call never holds up the game.
+        $registrar->on(Hooks::DIALOGUE_REPLY_COMPLETED, static function (DialogueReplyCompletedEvent $reply) use ($mail, $context): void {
+            try {
+                $mail->publishEvidence();
+                $mail->replyTick();
+            } catch (Throwable $error) {
+                $context->log(\Chim\Lib\Logger::WARN, 'Sealed Fates could not process letters after a reply: ' . $error->getMessage());
+            }
+        });
         $registrar->on(Hooks::SAVE_LOADED, fn (SaveEvent $save) => $letters->rewind($save));
         $registrar->on(Hooks::PLAYTHROUGH_DELETED, fn (PlaythroughDeletedEvent $deleted) => $letters->forgetPlaythrough($deleted->playthroughId));
+        $registrar->worker(new MailWorker($context, $mail, $companions));
+        $registrar->service('written_evidence', $evidence);
 
         $registrar->route('GET', 'letters', fn (PluginRoute $route): ApiResponse => self::answer(fn (): array => ['letters' => $letters->list()]));
         $registrar->route('POST', 'letters', fn (PluginRoute $route): ApiResponse => self::write($route, fn (array $body): array => ['letter' => $letters->compose($body)]));
-        foreach (['dispatch', 'retry', 'close'] as $verb) {
+        foreach (['dispatch', 'retry', 'close', 'check'] as $verb) {
             $registrar->route('POST', 'letters/{id}/' . $verb, fn (PluginRoute $route): ApiResponse => self::write(
                 $route,
                 fn (array $body): array => ['letter' => $letters->{$verb}((string) $route->parameters['id'])],
             ));
         }
+        $registrar->route('GET', 'items', fn (PluginRoute $route): ApiResponse => self::answer(fn (): array => $inventory->items((string) ($route->query['owner'] ?? 'player'))));
+        $registrar->route('POST', 'items/scan', fn (PluginRoute $route): ApiResponse => self::write($route, fn (array $body): array => $inventory->requestScan((string) ($body['owner'] ?? ''))));
+        // Only the game half posts inventories (ChimSealedFatesChim.PostInventory).
+        $registrar->route('POST', 'inventory', static function (PluginRoute $route) use ($inventory): ApiResponse {
+            if (!$route->fromGame()) {
+                return new ApiResponse(403, ['error' => 'game_only']);
+            }
+
+            return self::answer(fn (): array => ['stored' => $inventory->store($route->json() ?? [])]);
+        });
     }
 
     /**

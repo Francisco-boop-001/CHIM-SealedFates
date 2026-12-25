@@ -9,6 +9,7 @@
     const base = root.dataset.apiBase;
     const status = root.querySelector('[data-status]');
     const messages = {
+        scheduled: 'The letter is in transit. Sealed Fates sends it when its travel time ends.',
         queued: 'Letter saved. It is waiting to send: keep Skyrim running with CHIM connected, then press Dispatch.',
         dispatched: 'Letter dispatched. The game has not reported the delivery yet; refresh this page in a moment.',
         delivered: 'Letter delivered.',
@@ -56,6 +57,39 @@
     if (!form) {
         return;
     }
+
+    // The item search: the payer's items as the game last reported them, offered in every item field.
+    const catalog = form.querySelector('#sealed-fates-items') || root.querySelector('#sealed-fates-items');
+    const itemsStatus = root.querySelector('[data-items-status]');
+    const refresh = root.querySelector('[data-items-refresh]');
+    async function loadItems() {
+        const owner = form.elements.payer.value;
+        let data = {items: []};
+        try {
+            data = await (await fetch(base + 'items?owner=' + encodeURIComponent(owner), {headers: {Accept: 'application/json'}})).json();
+        } catch (error) {
+            data = {items: []};
+        }
+        catalog.replaceChildren(...(data.items || []).map(item => {
+            const option = document.createElement('option');
+            option.value = item.form_id;
+            option.textContent = item.name + ' (' + item.quantity + ')';
+            return option;
+        }));
+        itemsStatus.textContent = data.scanned_at
+            ? (data.items || []).length + ' items, reported by the game at ' + data.scanned_at + '.'
+            : 'No items reported for this payer yet. The game reports yours after each load; press Refresh for an NPC payer.';
+    }
+    form.elements.payer.addEventListener('change', loadItems);
+    refresh.addEventListener('click', async () => {
+        refresh.disabled = true;
+        const answer = await post('items/scan', {owner: form.elements.payer.value});
+        itemsStatus.textContent = answer.ok
+            ? 'Asked the game. The list updates in a few seconds.'
+            : 'Could not ask the game: ' + String(answer.body.error || 'unknown error').replace(/_/g, ' ') + '.';
+        window.setTimeout(() => { loadItems(); refresh.disabled = false; }, 4000);
+    });
+    loadItems();
 
     // Narrows every name list to the names that hold the search text; the chosen names stay.
     const search = form.querySelector('[data-search]');

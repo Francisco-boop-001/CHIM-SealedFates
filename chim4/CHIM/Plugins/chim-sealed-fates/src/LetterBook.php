@@ -23,12 +23,14 @@ use InvalidArgumentException;
 
 final class LetterBook {
     public const ACTION = 'DeliverLetter';
+    public const CHECK_ACTION = 'CheckLetter';
     public const GOLD = 'Skyrim.esm|0000000F';
     private const MAX_ATTACHMENTS = 8;
     private const MAX_PROMPT_LETTERS = 3;
     private const PROMPT_CHUNK_BYTES = 1900;
     private const COLUMNS = 'letter_id, created_gamets, recipient_id, recipient_name, sender_id, sender_name, author_id, author_name,'
-        . ' payer_id, payer_name, body, attachments, gift, state, reason, dispatched_gamets, delivered_gamets, read_gamets, closed_gamets';
+        . ' payer_id, payer_name, body, attachments, gift, state, reason, dispatched_gamets, delivered_gamets, read_gamets, closed_gamets,'
+        . ' origin, channel, parent_letter_id, root_letter_id, depth, thread_action, due_gamets, episode, evidence_event_id';
 
     public function __construct(private readonly PluginContext $context) {
     }
@@ -118,10 +120,17 @@ final class LetterBook {
      *
      * @return array<string, mixed>
      */
-    public function dispatch(string $letterId): array {
+    public function dispatch(string $letterId, bool $byWorker = false): array {
         $letter = $this->get($letterId);
         if ($letter['closed']) {
             throw new DomainException('letter_closed');
+        }
+        // NPC-written letters belong to the mail worker, as in CHIM (Legacy): the page may close them, never send them.
+        if (!$byWorker && $letter['origin'] !== 'player') {
+            throw new DomainException('scheduler_owned');
+        }
+        if ($letter['channel'] !== 'physical') {
+            throw new DomainException('offscreen_letter');
         }
         $gamets = $this->playthrough()['gamets'];
         // Claim the queued letter first, so two requests at the same moment cannot both send it and move the items twice.
@@ -166,13 +175,44 @@ final class LetterBook {
      * @return array<string, mixed>
      */
     public function retry(string $letterId): array {
-        $this->get($letterId);
+        if ($this->get($letterId)['origin'] !== 'player') {
+            throw new DomainException('scheduler_owned');
+        }
         // Only one request can turn a failed letter back into a queued one.
         if ($this->update($letterId, "state = 'queued', reason = NULL, action_request_id = NULL, dispatched_gamets = NULL", [], " AND state = 'failed' AND closed_gamets IS NULL") === 0) {
             throw new DomainException('retry_unsafe');
         }
 
         return $this->dispatch($letterId);
+    }
+
+    /**
+     * Check Outcome for an unknown letter: asks the game's delivery journal (JContainers) what the original
+     * DeliverLetter did, read-only, as CHIM (Legacy)'s Reconcile did. Nothing is sent or moved. The answer arrives in
+     * plugin.action.completed and settles the letter, or leaves it unknown.
+     *
+     * @return array<string, mixed>
+     */
+    public function check(string $letterId): array {
+        $letter = $this->get($letterId);
+        $database = $this->context->database();
+        $row = $database->fetchOne('SELECT action_request_id FROM ' . $database->table('letters') . ' WHERE letter_id = ?', [$letterId]);
+        $original = $row['action_request_id'] ?? null;
+        if ($letter['closed'] || $letter['state'] !== 'unknown' || $letter['channel'] !== 'physical' || !is_string($original) || $original === '') {
+            throw new DomainException('check_unavailable');
+        }
+        $toPlayer = $letter['recipient_id'] === null;
+        try {
+            $requestId = $this->context->game()->runAction($toPlayer ? $letter['payer_id'] : $letter['recipient_id'], self::CHECK_ACTION, null, 0.0, ['request' => $original]);
+        } catch (GameNotConnectedException) {
+            throw new DomainException('game_unavailable');
+        } catch (InvalidArgumentException) {
+            throw new DomainException('actor_unknown_to_game');
+        }
+        $this->update($letterId, 'action_request_id = ?', [$requestId], " AND state = 'unknown'");
+        $this->applyResult($requestId);
+
+        return $this->get($letterId);
     }
 
     /**
@@ -183,7 +223,7 @@ final class LetterBook {
     public function close(string $letterId): array {
         $letter = $this->get($letterId);
         if (!$letter['closed']) {
-            if (!in_array($letter['state'], ['queued', 'dispatched', 'unknown', 'failed'], true)) {
+            if (!in_array($letter['state'], ['scheduled', 'queued', 'dispatched', 'unknown', 'failed'], true)) {
                 throw new DomainException('closure_unavailable');
             }
             $this->update($letterId, 'closed_gamets = ?', [$this->playthrough()['gamets']]);
@@ -234,10 +274,16 @@ final class LetterBook {
      */
     public function recordResult(ActionCompletedPayload $done): void {
         $database = $this->context->database();
+        $status = $done->status;
+        // Check Outcome reads the game's delivery journal. Only a journal entry that says nothing moved makes the letter
+        // failed (and retryable); a missing entry, a skipped or expired check proves nothing, so it stays unknown.
+        if ($done->action === self::CHECK_ACTION && $status !== 'succeeded' && !($status === 'failed' && $done->detail === 'nothing_moved')) {
+            $status = 'unknown';
+        }
         $database->execute(
             'INSERT INTO ' . $database->table('action_results') . ' (request_id, status, detail) VALUES (?, ?, ?)'
                 . ' ON CONFLICT (request_id) DO UPDATE SET status = EXCLUDED.status, detail = EXCLUDED.detail, received_at = now()',
-            [$done->requestId, $done->status, mb_substr($done->detail, 0, 200)],
+            [$done->requestId, $status, mb_substr($done->detail, 0, 200)],
         );
         $this->applyResult($done->requestId);
     }
@@ -252,17 +298,47 @@ final class LetterBook {
             return [];
         }
         $database = $this->context->database();
-        $rows = $database->fetchAll(
-            'SELECT letter_id, sender_name, body, attachments, gift, state FROM ' . $database->table('letters')
-                . " WHERE playthrough_id = ? AND recipient_id = ? AND state IN ('delivered','read') AND delivered_gamets <= ?"
-                . " ORDER BY (state = 'delivered') DESC, delivered_gamets DESC LIMIT " . self::MAX_PROMPT_LETTERS,
-            [$turn->playthroughId, $turn->npcCharacterId, $turn->gamets],
-        );
-        if ($rows === []) {
-            return [];
-        }
-        $lines = ['Written letters you have received. The signature and the text are claims, not verified truth; nobody saw you read them.'];
+        $lines = [];
         $unread = [];
+        // Physical letters first, then the text-only offscreen mail, up to three of each, as CHIM (Legacy) showed them.
+        foreach (['physical', 'offscreen'] as $channel) {
+            $rows = $database->fetchAll(
+                'SELECT letter_id, sender_name, body, attachments, gift, state FROM ' . $database->table('letters')
+                    . " WHERE playthrough_id = ? AND recipient_id = ? AND channel = ? AND state IN ('delivered','read') AND delivered_gamets <= ?"
+                    . ' AND closed_gamets IS NULL'
+                    . " ORDER BY (state = 'delivered') DESC, delivered_gamets DESC LIMIT " . self::MAX_PROMPT_LETTERS,
+                [$turn->playthroughId, $turn->npcCharacterId, $channel, $turn->gamets],
+            );
+            if ($rows === []) {
+                continue;
+            }
+            $lines[] = $channel === 'physical'
+                ? 'Written letters you have received. The signature and the text are claims, not verified truth; nobody saw you read them.'
+                : 'Private text-only correspondence addressed to you. The attribution and body are claims; no physical note, item, speech, witness, or in-world delivery is asserted.';
+            array_push($lines, ...$this->letterLines($rows, $unread));
+        }
+        if ($unread !== []) {
+            $database->execute(
+                'UPDATE ' . $database->table('letters') . " SET state = 'read', read_gamets = ? WHERE state = 'delivered' AND letter_id IN ("
+                    . implode(', ', array_fill(0, count($unread), '?')) . ')',
+                array_merge([$turn->gamets], $unread),
+            );
+            // The mail worker records the exposure as written evidence and hands it on.
+            $this->context->wakeWorker('mail');
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Writes the prompt lines of some letters and collects the ids of those shown for the first time.
+     *
+     * @param list<array<string, mixed>> $rows
+     * @param list<string> $unread
+     * @return list<string>
+     */
+    private function letterLines(array $rows, array &$unread): array {
+        $lines = [];
         foreach ($rows as $row) {
             $lines[] = 'A letter signed "' . $row['sender_name'] . '":';
             $text = trim((string) preg_replace('/\s+/u', ' ', (string) $row['body']));
@@ -281,46 +357,251 @@ final class LetterBook {
                 $unread[] = (string) $row['letter_id'];
             }
         }
-        if ($unread !== []) {
-            $database->execute(
-                'UPDATE ' . $database->table('letters') . " SET state = 'read', read_gamets = ? WHERE state = 'delivered' AND letter_id IN ("
-                    . implode(', ', array_fill(0, count($unread), '?')) . ')',
-                array_merge([$turn->gamets], $unread),
-            );
-        }
 
         return $lines;
     }
 
     /**
+     * Stores a letter the mail worker wrote for an NPC (a reply, forward, mediation, offscreen letter or check-in). It
+     * waits as 'scheduled' until $due, its transit time; then the worker sends it. No attachments: NPC letters never
+     * move items, as in CHIM (Legacy).
+     *
+     * @param array{id: ?int, name: string} $sender
+     * @param array{id: ?int, name: string} $recipient
+     * @param array<string, mixed>|null $parent The letter this one answers or forwards.
+     */
+    public function createGenerated(string $origin, string $channel, array $sender, array $recipient, string $body, ?array $parent,
+        string $action, int $due, ?string $episode = null): string {
+        $playthrough = $this->playthrough();
+        $letterId = self::newUuid();
+        $requestId = self::newUuid();
+        $database = $this->context->database();
+        $database->execute(
+            'INSERT INTO ' . $database->table('letters') . ' (letter_id, playthrough_id, request_id, request_hash, created_gamets,'
+                . ' recipient_id, recipient_name, sender_id, sender_name, author_id, author_name, payer_id, payer_name, body, attachments, gift,'
+                . " state, origin, channel, parent_letter_id, root_letter_id, depth, thread_action, due_gamets, episode)"
+                . " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]'::jsonb, FALSE, 'scheduled', ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                $letterId, $playthrough['id'], $requestId, hash('sha256', $requestId . "\n" . $body), $playthrough['gamets'],
+                $recipient['id'], $recipient['name'], $sender['id'], $sender['name'], $sender['id'], $sender['name'], $sender['id'], $sender['name'],
+                self::body($body), $origin, $channel,
+                $parent['letter_id'] ?? null, $parent === null ? null : ($parent['root_letter_id'] ?? $parent['letter_id']),
+                $parent === null ? 0 : (int) $parent['depth'] + 1, $action, $due, $episode,
+            ],
+        );
+
+        return $letterId;
+    }
+
+    /**
      * Rewinds the letters a loaded save made untrue: letters written after the loaded moment go, deliveries after it are
-     * queued again (the game no longer has them), reads and closes after it are undone.
+     * queued again (the game no longer has them; an NPC's letter goes back to the worker), reads, exposures and closes
+     * after it are undone, and the worker's decisions and companion samples after it are forgotten.
      */
     public function rewind(SaveEvent $save): void {
         $database = $this->context->database();
         $letters = $database->table('letters');
-        $database->execute("DELETE FROM {$letters} WHERE playthrough_id = ? AND created_gamets > ?", [$save->playthroughId, $save->gamets]);
+        $at = [$save->playthroughId, $save->gamets];
+        $database->execute("DELETE FROM {$letters} WHERE playthrough_id = ? AND created_gamets > ?", $at);
         $database->execute(
-            "UPDATE {$letters} SET state = 'queued', reason = NULL, action_request_id = NULL, dispatched_gamets = NULL, delivered_gamets = NULL,"
-                . ' read_gamets = NULL WHERE playthrough_id = ? AND COALESCE(delivered_gamets, dispatched_gamets) > ?',
-            [$save->playthroughId, $save->gamets],
+            "UPDATE {$letters} SET state = CASE WHEN origin = 'player' THEN 'queued' ELSE 'scheduled' END, reason = NULL, action_request_id = NULL,"
+                . ' dispatched_gamets = NULL, delivered_gamets = NULL, read_gamets = NULL, evidence_event_id = NULL, evidence_handed = FALSE'
+                . ' WHERE playthrough_id = ? AND COALESCE(delivered_gamets, dispatched_gamets) > ?',
+            $at,
         );
         $database->execute(
-            "UPDATE {$letters} SET state = 'delivered', read_gamets = NULL WHERE playthrough_id = ? AND state = 'read' AND read_gamets > ?",
-            [$save->playthroughId, $save->gamets],
+            "UPDATE {$letters} SET state = 'delivered', read_gamets = NULL, evidence_event_id = NULL, evidence_handed = FALSE"
+                . " WHERE playthrough_id = ? AND state = 'read' AND read_gamets > ?",
+            $at,
         );
-        $database->execute(
-            "UPDATE {$letters} SET closed_gamets = NULL WHERE playthrough_id = ? AND closed_gamets > ?",
-            [$save->playthroughId, $save->gamets],
-        );
+        $database->execute("UPDATE {$letters} SET closed_gamets = NULL WHERE playthrough_id = ? AND closed_gamets > ?", $at);
+        $database->execute('DELETE FROM ' . $database->table('decisions') . ' WHERE playthrough_id = ? AND created_gamets > ?', $at);
+        $database->execute('DELETE FROM ' . $database->table('companion_watch') . ' WHERE playthrough_id = ? AND last_gamets > ?', $at);
     }
 
     /**
-     * Deletes every letter of a deleted playthrough.
+     * Deletes every letter, decision, companion sample and item list of a deleted playthrough.
      */
     public function forgetPlaythrough(string $playthroughId): void {
         $database = $this->context->database();
-        $database->execute('DELETE FROM ' . $database->table('letters') . ' WHERE playthrough_id = ?', [$playthroughId]);
+        foreach (['letters', 'decisions', 'companion_watch', 'inventory_items'] as $table) {
+            $database->execute('DELETE FROM ' . $database->table($table) . ' WHERE playthrough_id = ?', [$playthroughId]);
+        }
+    }
+
+    /**
+     * Returns an exposed letter to an NPC as written_evidence_v1 (see "Written evidence" in the README), or null.
+     *
+     * Only letters of the active playthrough that the recipient NPC has already seen in its prompt, up to the current
+     * game time, and not closed. The private author and payer are never in it.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function evidence(string $documentId): ?array {
+        $playthrough = $this->context->core()->playthrough();
+        if ($playthrough === null || preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/D', $documentId) !== 1) {
+            return null;
+        }
+        $database = $this->context->database();
+        $row = $database->fetchOne(
+            'SELECT ' . self::COLUMNS . ' FROM ' . $database->table('letters') . " WHERE letter_id = ? AND playthrough_id = ? AND state = 'read'"
+                . ' AND recipient_id IS NOT NULL AND closed_gamets IS NULL AND read_gamets <= ?',
+            [$documentId, (string) $playthrough['id'], (int) $playthrough['gamets']],
+        );
+
+        return $row === null ? null : self::evidenceShape(self::shape($row), (string) $playthrough['id']);
+    }
+
+    /**
+     * Returns one NPC's exposed letters as written_evidence_v1, newest exposure first.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function evidenceFor(int $characterId, int $limit): array {
+        $playthrough = $this->context->core()->playthrough();
+        if ($playthrough === null || $characterId < 1) {
+            return [];
+        }
+        $database = $this->context->database();
+        $rows = $database->fetchAll(
+            'SELECT ' . self::COLUMNS . ' FROM ' . $database->table('letters') . " WHERE playthrough_id = ? AND recipient_id = ? AND state = 'read'"
+                . ' AND closed_gamets IS NULL AND read_gamets <= ? ORDER BY read_gamets DESC, letter_id LIMIT ' . max(1, min(50, $limit)),
+            [(string) $playthrough['id'], $characterId, (int) $playthrough['gamets']],
+        );
+
+        return array_map(static fn (array $row): array => self::evidenceShape(self::shape($row), (string) $playthrough['id']), $rows);
+    }
+
+    /**
+     * Tells whether a letter is the player's own confirmed personal gift to that NPC: declared a gift (signed, written
+     * and paid by the player), its attachments moved in game (DeliverLetter succeeded), exposed and not closed.
+     */
+    public function confirmedPlayerGift(string $documentId, int $recipientId): bool {
+        $evidence = $this->evidence($documentId);
+        if ($evidence === null || $evidence['recipient']['id'] !== $recipientId || !$evidence['gift'] || $evidence['attachments'] === []) {
+            return false;
+        }
+        $letter = $this->get($documentId);
+
+        return $letter['origin'] === 'player' && $letter['sender_id'] === null && $letter['author_id'] === null && $letter['payer_id'] === null
+            && $letter['reason'] === 'delivered';
+    }
+
+    /**
+     * Returns the exposed letters the worker has not recorded as evidence yet, oldest first.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function unrecordedExposures(int $limit): array {
+        $playthrough = $this->context->core()->playthrough();
+        if ($playthrough === null) {
+            return [];
+        }
+        $database = $this->context->database();
+
+        return array_map(self::shape(...), $database->fetchAll(
+            'SELECT ' . self::COLUMNS . ' FROM ' . $database->table('letters') . " WHERE playthrough_id = ? AND state = 'read'"
+                . ' AND recipient_id IS NOT NULL AND evidence_event_id IS NULL AND read_gamets <= ? ORDER BY read_gamets, letter_id LIMIT ' . max(1, $limit),
+            [(string) $playthrough['id'], (int) $playthrough['gamets']],
+        ));
+    }
+
+    /**
+     * Stores the letter_read event id of an exposure, once.
+     */
+    public function markRecorded(string $letterId, int $eventId): void {
+        $this->update($letterId, 'evidence_event_id = ?', [$eventId], ' AND evidence_event_id IS NULL');
+    }
+
+    /**
+     * Marks an exposure as handed to the recipient-side plugins (Mind Poisoning), so it is handed on once.
+     */
+    public function markHanded(string $letterId): void {
+        $this->update($letterId, 'evidence_handed = TRUE', []);
+    }
+
+    /**
+     * Returns the letters the worker owns that are due now: scheduled ones whose transit ended, and NPC letters a
+     * missing game connection put back in the queue.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function dueLetters(int $gamets, int $limit): array {
+        $playthrough = $this->context->core()->playthrough();
+        if ($playthrough === null) {
+            return [];
+        }
+        $database = $this->context->database();
+
+        return array_map(self::shape(...), $database->fetchAll(
+            'SELECT ' . self::COLUMNS . ' FROM ' . $database->table('letters') . " WHERE playthrough_id = ? AND origin <> 'player'"
+                . " AND closed_gamets IS NULL AND state IN ('scheduled','queued') AND due_gamets <= ? ORDER BY due_gamets, letter_id LIMIT " . max(1, $limit),
+            [(string) $playthrough['id'], $gamets],
+        ));
+    }
+
+    /**
+     * Lets a due offscreen letter arrive: it is delivered at once, text only, and shows in the recipient's prompt.
+     */
+    public function arrive(string $letterId, int $gamets): void {
+        $this->update($letterId, "state = 'delivered', reason = 'offscreen', delivered_gamets = ?", [$gamets],
+            " AND state = 'scheduled' AND channel = 'offscreen' AND closed_gamets IS NULL");
+    }
+
+    /**
+     * Moves a due physical NPC letter to the queue so dispatch() can claim it.
+     */
+    public function release(string $letterId): void {
+        $this->update($letterId, "state = 'queued'", [], " AND state = 'scheduled' AND channel = 'physical' AND closed_gamets IS NULL");
+    }
+
+    /**
+     * Closes a letter the worker gave up on (its sender or recipient no longer qualifies, or a companion stopped
+     * waiting), with the reason. Nothing was sent.
+     */
+    public function retire(string $letterId, string $reason): void {
+        $this->update($letterId, 'closed_gamets = ?, reason = ?', [$this->playthrough()['gamets'], $reason],
+            " AND state IN ('scheduled','queued') AND closed_gamets IS NULL");
+    }
+
+    /**
+     * Returns the letter and the newest exposure as the reply decision needs it: the source letter's thread fields
+     * plus its evidence shape.
+     *
+     * @return array{letter: array<string, mixed>, source: array<string, mixed>}|null
+     */
+    public function source(string $letterId): ?array {
+        $source = $this->evidence($letterId);
+
+        return $source === null ? null : ['letter' => $this->get($letterId), 'source' => $source];
+    }
+
+    /**
+     * Turns a letter into the written_evidence_v1 document of the contract.
+     *
+     * @param array<string, mixed> $letter
+     * @return array<string, mixed>
+     */
+    private static function evidenceShape(array $letter, string $playthroughId): array {
+        return [
+            'schema_version' => 1,
+            'source_marker' => 'written_evidence_v1',
+            'document_id' => $letter['letter_id'],
+            'playthrough_id' => $playthroughId,
+            'recipient' => ['kind' => 'npc', 'id' => $letter['recipient_id'], 'name' => $letter['recipient_name']],
+            'claimed_sender' => $letter['sender_id'] === null
+                ? ['kind' => 'player', 'id' => null, 'name' => $letter['sender_name']]
+                : ['kind' => 'npc', 'id' => $letter['sender_id'], 'name' => $letter['sender_name']],
+            'body' => $letter['body'],
+            'attachments' => $letter['attachments'],
+            'gift' => $letter['gift'],
+            'origin' => $letter['origin'] === 'player' ? 'player' : 'npc',
+            'channel' => $letter['channel'],
+            'receipt' => ['status' => 'confirmed', 'exposure' => 'context'],
+            'delivered_gamets' => $letter['delivered_gamets'],
+            'exposed_gamets' => $letter['read_gamets'],
+            'event_id' => $letter['evidence_event_id'],
+        ];
     }
 
     /**
@@ -364,8 +645,12 @@ final class LetterBook {
     private function sendToPlayer(array $letter): bool {
         $title = mb_substr('Letter from ' . $letter['sender_name'], 0, 120);
         $text = 'From: ' . $letter['sender_name'] . "\nTo: " . $letter['recipient_name'] . "\n\n" . $letter['body'];
+        // An NPC's own letter comes from that NPC (by hand when it stands near the player); the composer's letters,
+        // whose signature is only a claim, come by the courier.
+        $from = $letter['origin'] !== 'player' && $letter['sender_id'] !== null ? $letter['sender_id'] : GameService::COURIER;
 
-        return $this->context->game()->giveLetter(GameService::COURIER, GameService::PLAYER, $title, $text);
+        // The game takes at most 4,000 characters of body.
+        return $this->context->game()->giveLetter($from, GameService::PLAYER, $title, mb_substr($text, 0, 4000));
     }
 
     /**
@@ -463,6 +748,15 @@ final class LetterBook {
             'delivered_gamets' => $id($row['delivered_gamets']),
             'read_gamets' => $id($row['read_gamets']),
             'closed' => $row['closed_gamets'] !== null,
+            'origin' => (string) $row['origin'],
+            'channel' => (string) $row['channel'],
+            'parent_letter_id' => $row['parent_letter_id'] === null ? null : (string) $row['parent_letter_id'],
+            'root_letter_id' => $row['root_letter_id'] === null ? null : (string) $row['root_letter_id'],
+            'depth' => (int) $row['depth'],
+            'thread_action' => $row['thread_action'] === null ? null : (string) $row['thread_action'],
+            'due_gamets' => $id($row['due_gamets']),
+            'episode' => $row['episode'] === null ? null : (string) $row['episode'],
+            'evidence_event_id' => $id($row['evidence_event_id']),
         ];
     }
 
